@@ -10,6 +10,10 @@ import queue
 import threading
 import time
 import tkinter as tk
+import os
+import sys
+from pathlib import Path
+from datetime import datetime
 from tkinter import ttk, messagebox
 
 import cv2
@@ -25,127 +29,112 @@ except ImportError:
 APP_TITLE = "小地圖紅點雷達偵測器"
 
 
+def app_folder() -> Path:
+    """EXE 模式存放在 EXE 同層；原始碼模式存放在 main.py 同層。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def resource_path(name: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / name
+
+
+
 class RegionSelector:
-    """每台實體螢幕各建立一個遮罩，使用 Windows 虛擬桌面座標框選。"""
+    """使用單一虛擬桌面遮罩，覆蓋所有螢幕（含位於左側/上方的負座標螢幕）。"""
     def __init__(self, parent: tk.Tk, callback):
+        import ctypes
         self.parent = parent
         self.callback = callback
-        self.callback_done = False
+        self.done = False
         self.start_x = self.start_y = 0
         self.rect = None
-        self.active_canvas = None
-        self.windows = []
 
-        # MSS 回傳的是 Windows 虛擬桌面的實體像素座標，可能含負值。
-        with mss.mss() as sct:
-            monitors = [dict(m) for m in sct.monitors[1:]]
-        if not monitors:
-            monitors = [{"left": 0, "top": 0,
-                         "width": parent.winfo_screenwidth(),
-                         "height": parent.winfo_screenheight()}]
+        # Windows 虛擬桌面範圍：SM_X/YVIRTUALSCREEN 與 SM_CX/CYVIRTUALSCREEN。
+        user32 = ctypes.windll.user32
+        self.left = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+        self.top = user32.GetSystemMetrics(77)          # SM_YVIRTUALSCREEN
+        self.width = user32.GetSystemMetrics(78)        # SM_CXVIRTUALSCREEN
+        self.height = user32.GetSystemMetrics(79)       # SM_CYVIRTUALSCREEN
+        if self.width <= 0 or self.height <= 0:
+            raise RuntimeError("無法取得 Windows 虛擬桌面範圍，請確認螢幕已正確連接。")
 
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            HWND_TOPMOST = -1
-            SWP_NOACTIVATE = 0x0010
-            SWP_SHOWWINDOW = 0x0040
-            for index, mon in enumerate(monitors):
-                win = tk.Toplevel(parent)
-                win.overrideredirect(True)
-                win.attributes("-topmost", True)
-                win.attributes("-alpha", 0.28)
-                # 先建立視窗，再以原生 HWND 將外框放到螢幕的絕對座標。
-                win.geometry(f"{mon['width']}x{mon['height']}+0+0")
-                canvas = tk.Canvas(win, bg="#202020", cursor="crosshair",
-                                   highlightthickness=0, bd=0)
-                canvas.pack(fill="both", expand=True)
-                if index == 0:
-                    canvas.create_text(
-                        24, 24, anchor="nw",
-                        text="請在任一螢幕按住滑鼠左鍵拖曳框選小地圖；放開完成，Esc 取消",
-                        fill="white", font=("Microsoft JhengHei", 16, "bold")
-                    )
-                canvas.bind("<ButtonPress-1>", self.on_down)
-                canvas.bind("<B1-Motion>", self.on_move)
-                canvas.bind("<ButtonRelease-1>", self.on_up)
-                win.bind_all("<Escape>", lambda _e: self.cancel())
-                self.windows.append((win, canvas, mon))
-                win.update_idletasks()
-                # wm_frame() 是 Windows 真正的頂層視窗 HWND；winfo_id() 在
-                # 某些 Tk 版本回傳的是內層 client HWND，直接移動會定位錯誤。
-                hwnd = int(win.wm_frame(), 0)
-                user32.SetWindowPos(
-                    hwnd, HWND_TOPMOST, int(mon["left"]), int(mon["top"]),
-                    int(mon["width"]), int(mon["height"]),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW
-                )
-                win.update_idletasks()
-            # 不強制把焦點鎖在主螢幕；使用者可直接點擊任一螢幕的遮罩。
-            self.windows[0][0].lift()
-        except Exception:
-            self._destroy_windows()
-            raise
+        self.win = tk.Toplevel(parent)
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.28)
+        self.win.geometry(f"{self.width}x{self.height}+0+0")
+        self.canvas = tk.Canvas(self.win, bg="#202020", cursor="crosshair",
+                                highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.create_text(
+            24, 24, anchor="nw",
+            text="請在主螢幕或副螢幕按住左鍵拖曳框選小地圖；放開完成，Esc 取消",
+            fill="white", font=("Microsoft JhengHei", 16, "bold")
+        )
+        self.canvas.bind("<ButtonPress-1>", self.on_down)
+        self.canvas.bind("<B1-Motion>", self.on_move)
+        self.canvas.bind("<ButtonRelease-1>", self.on_up)
+        self.win.bind("<Escape>", lambda _e: self.cancel())
+        self.win.bind_all("<Escape>", lambda _e: self.cancel())
+        self.win.update_idletasks()
 
-    def _monitor_for_canvas(self, canvas):
-        for _win, item_canvas, mon in self.windows:
-            if item_canvas is canvas:
-                return mon
-        return None
+        # Tk geometry 對負座標的解讀不一致，因此直接用 Win32 設定真正頂層視窗位置。
+        hwnd = int(self.win.wm_frame(), 0)
+        ok = user32.SetWindowPos(hwnd, -1, int(self.left), int(self.top),
+                                 int(self.width), int(self.height), 0x0010 | 0x0040)
+        if not ok:
+            self.win.destroy()
+            raise RuntimeError("無法建立跨螢幕框選遮罩。請重新啟動程式後再試。")
+        self.win.update_idletasks()
+        self.win.lift()
+        self.win.focus_force()
+
+    def _canvas_xy(self, x, y):
+        return x - self.left, y - self.top
 
     def on_down(self, event):
         self.start_x, self.start_y = event.x_root, event.y_root
-        self.active_canvas = event.widget
-        mon = self._monitor_for_canvas(self.active_canvas)
-        if mon is None:
-            return
         if self.rect is not None:
-            self.active_canvas.delete(self.rect)
-        x, y = self.start_x - mon["left"], self.start_y - mon["top"]
-        self.rect = self.active_canvas.create_rectangle(
+            self.canvas.delete(self.rect)
+        x, y = self._canvas_xy(self.start_x, self.start_y)
+        self.rect = self.canvas.create_rectangle(
             x, y, x, y, outline="#00ff88", width=3, fill=""
         )
 
     def on_move(self, event):
-        if self.rect is None or self.active_canvas is None:
+        if self.rect is None:
             return
-        mon = self._monitor_for_canvas(self.active_canvas)
-        if mon is None:
-            return
-        x1, y1 = self.start_x - mon["left"], self.start_y - mon["top"]
-        x2, y2 = event.x_root - mon["left"], event.y_root - mon["top"]
-        self.active_canvas.coords(self.rect, x1, y1, x2, y2)
+        x1, y1 = self._canvas_xy(self.start_x, self.start_y)
+        x2, y2 = self._canvas_xy(event.x_root, event.y_root)
+        self.canvas.coords(self.rect, x1, y1, x2, y2)
 
     def on_up(self, event):
-        if self.callback_done or self.active_canvas is None:
+        if self.done:
             return
         x1, y1 = self.start_x, self.start_y
         x2, y2 = event.x_root, event.y_root
         left, top = min(x1, x2), min(y1, y2)
         width, height = abs(x2 - x1), abs(y2 - y1)
-        self.callback_done = True
-        self._destroy_windows()
+        self.done = True
+        self.win.destroy()
         if width < 20 or height < 20:
             self.parent.deiconify()
             self.parent.lift()
             messagebox.showwarning("選取範圍太小", "請重新框選完整的小地圖區域。")
             return
-        self.callback({"left": left, "top": top,
-                       "width": width, "height": height})
-
-    def _destroy_windows(self):
-        for win, _canvas, _mon in self.windows:
-            try:
-                win.destroy()
-            except tk.TclError:
-                pass
-        self.windows.clear()
+        self.callback({"left": left, "top": top, "width": width, "height": height})
 
     def cancel(self):
-        if self.callback_done:
+        if self.done:
             return
-        self.callback_done = True
-        self._destroy_windows()
+        self.done = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
         self.parent.deiconify()
         self.parent.lift()
 
@@ -167,6 +156,14 @@ class RadarApp:
         self.was_detected = False
         self.total_alerts = 0
         self.current_count = 0
+        self.captcha_enabled = tk.BooleanVar(value=True)
+        self.captcha_thread = None
+        self.captcha_was_detected = False
+        self.last_captcha_capture = 0.0
+        self.captcha_total = 0
+        self.captcha_threshold = 0.66
+        self.captcha_output = app_folder() / "screenshots" / "lie_detection"
+        self.captcha_output.mkdir(parents=True, exist_ok=True)
 
         self.min_area = tk.IntVar(value=5)
         self.max_area = tk.IntVar(value=220)
@@ -199,18 +196,30 @@ class RadarApp:
         detect_box = ttk.LabelFrame(outer, text=" 2. 偵測設定 ", padding=10)
         detect_box.pack(fill="x", pady=5)
 
-        ttk.Label(detect_box, text="最小紅點面積（排除雜訊）").pack(anchor="w")
+        ttk.Label(detect_box, text="最小紅點面積（排除小型紅色雜訊）").pack(anchor="w")
         ttk.Scale(detect_box, from_=1, to=35, variable=self.min_area,
                   orient="horizontal").pack(fill="x")
         self.min_area_label = ttk.Label(detect_box, text="5 px")
         self.min_area_label.pack(anchor="e")
         self.min_area.trace_add("write", lambda *_: self.min_area_label.config(
-            text=f"{self.min_area.get()} px"))
+            text=f"{self.min_area.get()} px²"))
+
+        ttk.Label(detect_box, text="最大紅點面積（排除較大的紅色物件）").pack(anchor="w", pady=(5, 0))
+        self.max_area_var = tk.IntVar(value=220)
+        ttk.Scale(detect_box, from_=20, to=800, variable=self.max_area_var,
+                  orient="horizontal").pack(fill="x")
+        self.max_area_label = ttk.Label(detect_box, text="220 px²")
+        self.max_area_label.pack(anchor="e")
+        self.max_area_var.trace_add("write", lambda *_: self.max_area_label.config(
+            text=f"{self.max_area_var.get()} px²"))
 
         ttk.Checkbutton(detect_box, text="偵測到紅點時播放警報音",
                         variable=self.sound_enabled).pack(anchor="w", pady=(6, 2))
         ttk.Checkbutton(detect_box, text="紅點持續存在時，間隔播放警報",
                         variable=self.repeat_alarm).pack(anchor="w", pady=2)
+        ttk.Separator(detect_box, orient="horizontal").pack(fill="x", pady=7)
+        ttk.Checkbutton(detect_box, text="測謊視窗偵測＋自動截圖（只保存視窗區域）",
+                        variable=self.captcha_enabled).pack(anchor="w", pady=2)
 
         cooldown_row = ttk.Frame(detect_box)
         cooldown_row.pack(fill="x", pady=(5, 0))
@@ -227,6 +236,8 @@ class RadarApp:
         self.count_label.pack(anchor="w", pady=(5, 0))
         self.alert_label = ttk.Label(status_box, text="累計警報：0")
         self.alert_label.pack(anchor="w")
+        self.captcha_label = ttk.Label(status_box, text="測謊截圖：0 張")
+        self.captcha_label.pack(anchor="w")
 
         controls = ttk.Frame(outer)
         controls.pack(fill="x", pady=12)
@@ -239,7 +250,7 @@ class RadarApp:
 
         note = (
             "使用提示：請先讓遊戲保持視窗模式，框選小地圖本體（盡量不要包含外框及其他 UI）。\n"
-            "若漏偵測或誤報，可調整「最小紅點面積」。黃色角色不符合紅色 HSV 範圍，會自然排除。\n"
+            "若誤報，先提高最小面積或降低最大面積；若漏報則反向微調。紅點面積會隨遊戲解析度、縮放比例改變，沒有通用固定值。\n"
             "本程式只讀取螢幕影像，不會操作遊戲或讀取遊戲記憶體。"
         )
         ttk.Label(outer, text=note, wraplength=460, foreground="#555",
@@ -277,12 +288,15 @@ class RadarApp:
         self.stop_button.config(state="normal")
         # 在 UI 執行緒讀取 Tk 變數，再將純 Python 值交給背景執行緒。
         self.monitor_min_area = int(self.min_area.get())
-        self.monitor_max_area = int(self.max_area.get())
+        self.monitor_max_area = int(self.max_area_var.get())
         self.monitor_repeat_alarm = bool(self.repeat_alarm.get())
         self.monitor_cooldown = max(1.0, float(self.cooldown.get()))
         self.monitor_sound_enabled = bool(self.sound_enabled.get())
         self.worker = threading.Thread(target=self._monitor_loop, daemon=True)
         self.worker.start()
+        if self.captcha_enabled.get():
+            self.captcha_thread = threading.Thread(target=self._captcha_monitor_loop, daemon=True)
+            self.captcha_thread.start()
 
     def stop_monitoring(self):
         self.running = False
@@ -323,6 +337,65 @@ class RadarApp:
                         cy = int(moments["m01"] / moments["m00"])
                         points.append((cx, cy))
         return points
+
+    def _load_captcha_template(self):
+        """載入隨程式打包的測謊視窗範本。"""
+        path = resource_path("captcha_template.png")
+        template = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if template is None:
+            raise FileNotFoundError(f"找不到測謊範本：{path}")
+        return template
+
+    @staticmethod
+    def _match_captcha(screen_bgr, template_gray):
+        """多尺度範本比對；回傳最可能的視窗矩形與分數。"""
+        gray = cv2.cvtColor(screen_bgr, cv2.COLOR_BGR2GRAY)
+        best = (None, 0.0)
+        # 支援不同遊戲視窗大小與 Windows 顯示縮放。
+        for scale in (0.60, 0.70, 0.80, 0.90, 1.00, 1.10, 1.20, 1.30, 1.40, 1.50):
+            tw = int(template_gray.shape[1] * scale)
+            th = int(template_gray.shape[0] * scale)
+            if tw < 80 or th < 60 or tw > gray.shape[1] or th > gray.shape[0]:
+                continue
+            tmpl = cv2.resize(template_gray, (tw, th), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+            result = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+            _, score, _, location = cv2.minMaxLoc(result)
+            if score > best[1]:
+                x, y = location
+                best = ((x, y, tw, th), float(score))
+        return best
+
+    def _captcha_monitor_loop(self):
+        """掃描所有實體螢幕；確認測謊視窗後只保存裁切視窗，不連續重複存檔。"""
+        try:
+            template = self._load_captcha_template()
+            with mss.mss() as sct:
+                while not self.stop_event.is_set():
+                    found = None
+                    # monitors[0] 是虛擬桌面合併區；用實體螢幕逐一掃描可避開跨螢幕拼接問題。
+                    for mon in sct.monitors[1:]:
+                        shot = np.array(sct.grab(mon))
+                        frame = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
+                        rect, score = self._match_captcha(frame, template)
+                        if rect and score >= self.captcha_threshold:
+                            x, y, w, h = rect
+                            found = frame[max(0,y):min(frame.shape[0],y+h), max(0,x):min(frame.shape[1],x+w)].copy()
+                            break
+                    now = time.monotonic()
+                    if found is not None:
+                        # 同一個測謊視窗只在首次出現時截圖一次；消失後再次出現才會再存。
+                        if not self.captcha_was_detected:
+                            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                            out = self.captcha_output / f"lie_detection_{stamp}.png"
+                            cv2.imwrite(str(out), found)
+                            self.captcha_total += 1
+                            self.events.put(("captcha", str(out)))
+                        self.captcha_was_detected = True
+                    else:
+                        self.captcha_was_detected = False
+                    self.stop_event.wait(0.8)
+        except Exception as exc:
+            self.events.put(("captcha_error", str(exc)))
 
     def _monitor_loop(self):
         try:
@@ -370,6 +443,13 @@ class RadarApp:
                     self.status_label.config(text=f"⚠ 偵測到 {value} 個紅點！", foreground="red")
                     if self.monitor_sound_enabled:
                         self.play_alarm()
+                elif kind == "captcha":
+                    self.captcha_label.config(text=f"測謊截圖：{self.captcha_total} 張（已自動保存）")
+                    self.status_label.config(text="⚠ 偵測到疑似測謊視窗！已截圖", foreground="red")
+                    self.play_captcha_alarm()
+                elif kind == "captcha_error":
+                    self.status_label.config(text="測謊偵測初始化失敗", foreground="orange")
+                    messagebox.showwarning("測謊偵測提醒", value)
                 elif kind == "error":
                     self.stop_event.set()
                     self.running = False
@@ -394,6 +474,21 @@ class RadarApp:
                     winsound.Beep(1500, 180)
                     time.sleep(0.06)
                     winsound.Beep(1900, 220)
+                else:
+                    print("\a", end="", flush=True)
+            except RuntimeError:
+                pass
+        threading.Thread(target=_beep, daemon=True).start()
+
+    @staticmethod
+    def play_captcha_alarm():
+        """測謊專屬音效：三聲短促高音，與紅點警報區分。"""
+        def _beep():
+            try:
+                if winsound:
+                    for _ in range(3):
+                        winsound.Beep(2200, 140)
+                        time.sleep(0.10)
                 else:
                     print("\a", end="", flush=True)
             except RuntimeError:
