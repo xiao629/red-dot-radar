@@ -82,12 +82,22 @@ class RegionSelector:
         self.win.update_idletasks()
 
         # Tk geometry 對負座標的解讀不一致，因此直接用 Win32 設定真正頂層視窗位置。
-        hwnd = int(self.win.wm_frame(), 0)
+        # winfo_id() 是 Tk client HWND；GetAncestor(GA_ROOT) 取得真正頂層 HWND。
+        # 不可使用 wm_frame()：它回傳 Tk 視窗路徑字串（例如 .!toplevel），不是 HWND。
+        self.win.update_idletasks()
+        client_hwnd = int(self.win.winfo_id())
+        hwnd = int(user32.GetAncestor(client_hwnd, 2))  # GA_ROOT
+        if not hwnd:
+            hwnd = int(user32.GetParent(client_hwnd))
+        if not hwnd:
+            self.win.destroy()
+            raise RuntimeError("無法取得框選視窗的 Windows 視窗代號（HWND）。")
         ok = user32.SetWindowPos(hwnd, -1, int(self.left), int(self.top),
                                  int(self.width), int(self.height), 0x0010 | 0x0040)
         if not ok:
+            error_code = ctypes.get_last_error()
             self.win.destroy()
-            raise RuntimeError("無法建立跨螢幕框選遮罩。請重新啟動程式後再試。")
+            raise RuntimeError(f"無法建立跨螢幕框選遮罩（Windows 錯誤碼：{error_code}）。")
         self.win.update_idletasks()
         self.win.lift()
         self.win.focus_force()
@@ -261,7 +271,22 @@ class RadarApp:
             messagebox.showinfo("請先停止", "請先停止監控，再重新選取小地圖。")
             return
         self.root.withdraw()
-        self.root.after(250, lambda: RegionSelector(self.root, self._region_selected))
+        def open_selector():
+            try:
+                self.selector = RegionSelector(self.root, self._region_selected)
+            except Exception as exc:
+                # 框選視窗建立失敗時，恢復主程式並顯示原因，避免使用者以為程式閃退。
+                try:
+                    self.root.deiconify()
+                    self.root.lift()
+                except tk.TclError:
+                    pass
+                messagebox.showerror(
+                    "無法開啟螢幕框選",
+                    f"建立跨螢幕框選視窗時發生錯誤：\n{exc}\n\n"
+                    "請確認 Windows 顯示設定中的螢幕排列，然後再試一次。"
+                )
+        self.root.after(250, open_selector)
 
     def _region_selected(self, region):
         self.region = region
