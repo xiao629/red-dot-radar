@@ -52,19 +52,39 @@ class RegionSelector:
         self.start_x = self.start_y = 0
         self.rect = None
 
-        # Windows 虛擬桌面範圍：SM_X/YVIRTUALSCREEN 與 SM_CX/CYVIRTUALSCREEN。
-        user32 = ctypes.windll.user32
-        self.left = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-        self.top = user32.GetSystemMetrics(77)          # SM_YVIRTUALSCREEN
-        self.width = user32.GetSystemMetrics(78)        # SM_CXVIRTUALSCREEN
-        self.height = user32.GetSystemMetrics(79)       # SM_CYVIRTUALSCREEN
+        # 明確宣告 Win32 API 型別，避免 64 位元 Windows 的 HWND 被截斷。
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.IsWindow.argtypes = (wintypes.HWND,)
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = (
+            wintypes.HWND, wintypes.HWND,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.UINT
+        )
+        user32.SetWindowPos.restype = wintypes.BOOL
+
+        # Windows 虛擬桌面範圍（可包含位於主螢幕左側/上方的副螢幕）。
+        self.left = user32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+        self.top = user32.GetSystemMetrics(77)    # SM_YVIRTUALSCREEN
+        self.width = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
+        self.height = user32.GetSystemMetrics(79) # SM_CYVIRTUALSCREEN
         if self.width <= 0 or self.height <= 0:
-            raise RuntimeError("無法取得 Windows 虛擬桌面範圍，請確認螢幕已正確連接。")
+            raise RuntimeError(
+                f"Windows 回報的虛擬桌面尺寸無效：{self.width} x {self.height}。"
+            )
 
         self.win = tk.Toplevel(parent)
+        self.win.withdraw()
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
         self.win.attributes("-alpha", 0.28)
+        # 先用一般尺寸建立 Tk 視窗，再透過 Win32 移到虛擬桌面座標。
         self.win.geometry(f"{self.width}x{self.height}+0+0")
         self.canvas = tk.Canvas(self.win, bg="#202020", cursor="crosshair",
                                 highlightthickness=0, bd=0)
@@ -81,23 +101,36 @@ class RegionSelector:
         self.win.bind_all("<Escape>", lambda _e: self.cancel())
         self.win.update_idletasks()
 
-        # Tk geometry 對負座標的解讀不一致，因此直接用 Win32 設定真正頂層視窗位置。
-        # winfo_id() 是 Tk client HWND；GetAncestor(GA_ROOT) 取得真正頂層 HWND。
-        # 不可使用 wm_frame()：它回傳 Tk 視窗路徑字串（例如 .!toplevel），不是 HWND。
-        self.win.update_idletasks()
-        client_hwnd = int(self.win.winfo_id())
-        hwnd = int(user32.GetAncestor(client_hwnd, 2))  # GA_ROOT
+        # winfo_id() 是 Tk 視窗 HWND；GA_ROOT 取得可定位的頂層 HWND。
+        client_hwnd = wintypes.HWND(self.win.winfo_id())
+        hwnd = user32.GetAncestor(client_hwnd, 2)  # GA_ROOT
         if not hwnd:
-            hwnd = int(user32.GetParent(client_hwnd))
-        if not hwnd:
+            hwnd = client_hwnd
+        if not user32.IsWindow(hwnd):
             self.win.destroy()
-            raise RuntimeError("無法取得框選視窗的 Windows 視窗代號（HWND）。")
-        ok = user32.SetWindowPos(hwnd, -1, int(self.left), int(self.top),
-                                 int(self.width), int(self.height), 0x0010 | 0x0040)
+            raise RuntimeError(
+                f"Tk 回傳的視窗代號不是有效的 Windows 視窗（HWND={int(client_hwnd or 0)}）。"
+            )
+
+        # 視窗已由 Tk 設為 topmost；此處不再傳 HWND_TOPMOST，避免不同 ctypes
+        # 環境對 -1 的 HWND 轉型問題。SWP_NOZORDER 保留 topmost 屬性。
+        flags = 0x0004 | 0x0010 | 0x0040  # NOZORDER | NOACTIVATE | SHOWWINDOW
+        ctypes.set_last_error(0)
+        ok = user32.SetWindowPos(
+            hwnd, wintypes.HWND(), int(self.left), int(self.top),
+            int(self.width), int(self.height), flags
+        )
         if not ok:
             error_code = ctypes.get_last_error()
             self.win.destroy()
-            raise RuntimeError(f"無法建立跨螢幕框選遮罩（Windows 錯誤碼：{error_code}）。")
+            detail = ctypes.FormatError(error_code).strip() if error_code else "Windows 未提供錯誤描述"
+            raise RuntimeError(
+                "Windows 無法定位跨螢幕框選視窗。\n"
+                f"HWND={int(hwnd or 0)}, 虛擬桌面={self.left},{self.top} "
+                f"{self.width}x{self.height}。\n"
+                f"錯誤碼：{error_code}（{detail}）"
+            )
+        self.win.deiconify()
         self.win.update_idletasks()
         self.win.lift()
         self.win.focus_force()
