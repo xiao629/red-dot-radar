@@ -186,11 +186,11 @@ class RadarApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("510x610")
-        self.root.minsize(480, 570)
+        self.root.geometry("560x700")
+        self.root.minsize(520, 650)
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        self.region = None
+        self.regions = [None, None]  # 最多兩個小地圖，可只設定一個
         self.running = False
         self.stop_event = threading.Event()
         self.worker = None
@@ -223,18 +223,30 @@ class RadarApp:
 
         ttk.Label(outer, text="小地圖紅點雷達", font=("Microsoft JhengHei", 19, "bold")).pack(anchor="w")
         ttk.Label(
-            outer, text="框選小地圖後，持續偵測紅色玩家標記並播放警報。",
+            outer, text="可分別框選最多兩個小地圖，同時偵測紅色玩家標記並播放警報。",
             font=("Microsoft JhengHei", 9)
         ).pack(anchor="w", pady=(2, 12))
 
         region_box = ttk.LabelFrame(outer, text=" 1. 偵測範圍 ", padding=10)
         region_box.pack(fill="x", pady=5)
-        self.region_label = ttk.Label(region_box, text="尚未選取小地圖", foreground="#a33")
-        self.region_label.pack(anchor="w", pady=(0, 8))
-        row = ttk.Frame(region_box)
-        row.pack(fill="x")
-        ttk.Button(row, text="滑鼠框選小地圖", command=self.select_region).pack(side="left")
-        ttk.Button(row, text="重新選取", command=self.select_region).pack(side="left", padx=8)
+        self.region_labels = []
+        for slot in range(2):
+            row = ttk.Frame(region_box)
+            row.pack(fill="x", pady=3)
+            label = ttk.Label(
+                row, text=f"小地圖 {slot + 1}：尚未選取",
+                foreground="#a33", width=34
+            )
+            label.pack(side="left", anchor="w")
+            self.region_labels.append(label)
+            ttk.Button(
+                row, text=f"框選小地圖 {slot + 1}",
+                command=lambda i=slot: self.select_region(i)
+            ).pack(side="left", padx=4)
+            ttk.Button(
+                row, text="重新選取",
+                command=lambda i=slot: self.select_region(i)
+            ).pack(side="left", padx=2)
 
         detect_box = ttk.LabelFrame(outer, text=" 2. 偵測設定 ", padding=10)
         detect_box.pack(fill="x", pady=5)
@@ -292,23 +304,27 @@ class RadarApp:
         ttk.Button(outer, text="測試警報音", command=self.play_alarm).pack(fill="x")
 
         note = (
-            "使用提示：請先讓遊戲保持視窗模式，框選小地圖本體（盡量不要包含外框及其他 UI）。\n"
+            "使用提示：可分別框選小地圖 1、2（至少選一個）；請框選小地圖本體，盡量不要包含外框及其他 UI。\n"
             "若誤報，先提高最小面積或降低最大面積；若漏報則反向微調。紅點面積會隨遊戲解析度、縮放比例改變，沒有通用固定值。\n"
             "本程式只讀取螢幕影像，不會操作遊戲或讀取遊戲記憶體。"
         )
         ttk.Label(outer, text=note, wraplength=460, foreground="#555",
                   font=("Microsoft JhengHei", 8)).pack(anchor="w", pady=(8, 0))
 
-    def select_region(self):
+    def select_region(self, slot):
+        """選取指定的小地圖槽位（0 或 1），不影響另一個已選取區域。"""
         if self.running:
             messagebox.showinfo("請先停止", "請先停止監控，再重新選取小地圖。")
             return
         self.root.withdraw()
+
+        def on_selected(region):
+            self._region_selected(slot, region)
+
         def open_selector():
             try:
-                self.selector = RegionSelector(self.root, self._region_selected)
+                self.selector = RegionSelector(self.root, on_selected)
             except Exception as exc:
-                # 框選視窗建立失敗時，恢復主程式並顯示原因，避免使用者以為程式閃退。
                 try:
                     self.root.deiconify()
                     self.root.lift()
@@ -316,15 +332,15 @@ class RadarApp:
                     pass
                 messagebox.showerror(
                     "無法開啟螢幕框選",
-                    f"建立跨螢幕框選視窗時發生錯誤：\n{exc}\n\n"
+                    f"建立跨螢幕框選視窗時發生錯誤：\\n{exc}\\n\\n"
                     "請確認 Windows 顯示設定中的螢幕排列，然後再試一次。"
                 )
         self.root.after(250, open_selector)
 
-    def _region_selected(self, region):
-        self.region = region
-        self.region_label.config(
-            text=f"已選取：X={region['left']} Y={region['top']} "
+    def _region_selected(self, slot, region):
+        self.regions[slot] = dict(region)
+        self.region_labels[slot].config(
+            text=f"小地圖 {slot + 1}：X={region['left']} Y={region['top']} "
                  f"W={region['width']} H={region['height']}",
             foreground="green"
         )
@@ -332,8 +348,12 @@ class RadarApp:
         self.root.lift()
 
     def start_monitoring(self):
-        if not self.region:
-            messagebox.showwarning("尚未選取", "請先按「滑鼠框選小地圖」。")
+        selected_regions = [dict(region) for region in self.regions if region is not None]
+        if not selected_regions:
+            messagebox.showwarning(
+                "尚未選取",
+                "請至少框選一個小地圖；若同時遊玩兩個角色，請分別框選小地圖 1 和小地圖 2。"
+            )
             return
         if self.running:
             return
@@ -350,6 +370,7 @@ class RadarApp:
         self.monitor_repeat_alarm = bool(self.repeat_alarm.get())
         self.monitor_cooldown = max(1.0, float(self.cooldown.get()))
         self.monitor_sound_enabled = bool(self.sound_enabled.get())
+        self.monitor_regions = selected_regions
         self.worker = threading.Thread(target=self._monitor_loop, daemon=True)
         self.worker.start()
         if self.captcha_enabled.get():
@@ -459,12 +480,16 @@ class RadarApp:
         try:
             with mss.mss() as sct:
                 while not self.stop_event.is_set():
-                    shot = np.array(sct.grab(self.region))
-                    frame = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
-                    points = self.detect_red_points(
-                        frame, self.monitor_min_area, self.monitor_max_area
-                    )
-                    count = len(points)
+                    per_map_counts = []
+                    for region in self.monitor_regions:
+                        shot = np.array(sct.grab(region))
+                        frame = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
+                        points = self.detect_red_points(
+                            frame, self.monitor_min_area, self.monitor_max_area
+                        )
+                        per_map_counts.append(len(points))
+
+                    count = sum(per_map_counts)
                     now = time.monotonic()
 
                     if count > 0:
@@ -478,8 +503,8 @@ class RadarApp:
                     else:
                         self.was_detected = False
 
-                    self.events.put(("count", count))
-                    # 約 12 次/秒，避免不必要的 CPU 使用。
+                    self.events.put(("count", tuple(per_map_counts)))
+                    # 兩個區域依序擷取，維持原本每輪約 0.08 秒的等待。
                     self.stop_event.wait(0.08)
         except Exception as exc:
             self.events.put(("error", str(exc)))
@@ -491,9 +516,17 @@ class RadarApp:
             while True:
                 kind, value = self.events.get_nowait()
                 if kind == "count":
-                    self.current_count = value
-                    self.count_label.config(text=f"目前紅點數量：{value}")
-                    if self.running and value == 0:
+                    counts = list(value)
+                    total = sum(counts)
+                    self.current_count = total
+                    if len(counts) == 2:
+                        detail = f"小地圖 1：{counts[0]} 個；小地圖 2：{counts[1]} 個"
+                    else:
+                        detail = f"小地圖 1：{counts[0]} 個"
+                    self.count_label.config(
+                        text=f"目前紅點總數：{total}（{detail}）"
+                    )
+                    if self.running and total == 0:
                         self.status_label.config(text="監控中：目前沒有紅點", foreground="green")
                 elif kind == "alert":
                     self.total_alerts += 1
