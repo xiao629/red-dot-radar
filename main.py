@@ -418,12 +418,34 @@ class RadarApp:
         return points
 
     def _load_captcha_template(self):
-        """載入隨程式打包的測謊視窗範本。"""
-        path = resource_path("captcha_template.png")
-        template = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-        if template is None:
-            raise FileNotFoundError(f"找不到測謊範本：{path}")
-        return template
+        """優先載入 EXE 內嵌範本；相容舊版外部 PNG 打包方式。"""
+        # captcha_template_data.py 是一般 Python 模組，PyInstaller 會隨程式自動打包，
+        # 不再依賴 _MEIPASS 目錄中是否成功放入外部 PNG。
+        try:
+            from captcha_template_data import CAPTCHA_TEMPLATE_PNG
+            encoded = np.frombuffer(CAPTCHA_TEMPLATE_PNG, dtype=np.uint8)
+            template = cv2.imdecode(encoded, cv2.IMREAD_GRAYSCALE)
+            if template is not None:
+                return template
+        except Exception:
+            pass
+
+        # 備援：若內嵌模組不可用，仍嘗試舊版外部 PNG。
+        candidates = [
+            resource_path("captcha_template.png"),
+            app_folder() / "captcha_template.png",
+        ]
+        for path in candidates:
+            try:
+                template = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+                if template is not None:
+                    return template
+            except Exception:
+                continue
+
+        raise FileNotFoundError(
+            "測謊範本無法載入。已嘗試 EXE 內嵌範本、PyInstaller 暫存目錄及 EXE 同層。"
+        )
 
     @staticmethod
     def _match_captcha(screen_bgr, template_gray):
